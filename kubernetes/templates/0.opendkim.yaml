@@ -19,20 +19,56 @@ spec:
         - key: "node-role.kubernetes.io/control-plane"
           operator: "Exists"
           effect: "NoSchedule"
+      # The milter exits when MySQL is not answering yet, which on a cold
+      # start (a node reboot, a database restart) crash-loops it for as long
+      # as the database takes to come up. Wait for the database once here so
+      # the milter only starts when it can read its tables.
+      initContainers:
+        - name: wait-for-database
+          image: {{ .Values.repository }}
+          imagePullPolicy: Always
+          command:
+            - sh
+            - -c
+            - |
+              i=0
+              until nc -z "$DATABASE_HOSTNAME" "$DATABASE_PORT"; do
+                i=$((i + 1))
+                if [ "$i" -ge 60 ]; then
+                  echo "database $DATABASE_HOSTNAME:$DATABASE_PORT did not answer in 120s" >&2
+                  exit 1
+                fi
+                sleep 2
+              done
+          envFrom:
+            - configMapRef:
+                name: database-common
       containers:
         - name: {{ .Values.name }}
           image: {{ .Values.repository }}
           imagePullPolicy: Always
+          # A tcpSocket probe passes as soon as the socket listens, so the
+          # startup probe gives the milter its own bounded window and the
+          # readiness probe keeps it out of the service until it answers.
+          startupProbe:
+            tcpSocket:
+              port: {{ .Values.port }}
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 2
           readinessProbe:
             tcpSocket:
               port: {{ .Values.port }}
-            initialDelaySeconds: 60
-            periodSeconds: 60
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 2
           livenessProbe:
             tcpSocket:
               port: {{ .Values.port }}
-            initialDelaySeconds: 60
-            periodSeconds: 60
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+            timeoutSeconds: 2
           envFrom:
             - configMapRef:
                 name: services-info
